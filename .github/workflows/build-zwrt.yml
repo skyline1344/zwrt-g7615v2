@@ -1,0 +1,211 @@
+name: Build ZWRT Firmware
+# ZTE ZXHN G7615V2（中国联通 FTTR 主网关，vid=77）ZWRT 自定义云编译
+# 上游：fxfall/ZWRT@next（ImmortalWrt 25.12 + Linux 7.3，apk 包管理）
+# 用法：仓库 Actions -> Build ZWRT Firmware -> Run workflow
+# 首次编译约 45~90 分钟（建 ccache），之后重编约 15~25 分钟
+# 自定义入口：configs/g7615v2.config（插件）+ files/（界面/默认配置）+ patches/local/（本地补丁）
+on:
+  workflow_dispatch:
+    inputs:
+      config_file:
+        description: "配置文件路径"
+        required: true
+        default: "configs/g7615v2.config"
+      with_istore:
+        description: "集成 iStore（defconfig 后丢失将中止编译）"
+        required: false
+        default: "true"
+  # 如需每周日自动同步 fxfall/ZWRT 最新代码并发布新固件，取消下面两行注释：
+  # schedule:
+  #   - cron: "0 20 * * 0"
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      # 按编译器内容哈希校验（避免 CI 每次重建 toolchain 时间戳变化导致 ccache 失效）
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros
+      # 限制 ccache 容量，避免超出 GitHub 仓库免费 10 GB 缓存总额
+      CCACHE_MAXSIZE: 4G
+      # 多个 Go 模块代理：任一源失败自动切换下一源
+      GOPROXY: https://proxy.golang.org,https://goproxy.cn,direct
+    steps:
+      - name: Checkout config repo
+        uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+      - name: Install build dependencies
+        run: |
+          # 移除 runner 预装的 Microsoft 源：与构建无关，且其 InRelease 偶发 403 会拖垮 apt-get update
+          MS_LISTS=$(grep -rl 'packages\.microsoft\.com' /etc/apt/sources.list.d/ 2>/dev/null || true)
+          if [ -n "$MS_LISTS" ]; then sudo rm -f $MS_LISTS; echo "removed: $MS_LISTS"; fi
+          sudo apt-get update -y || { sleep 10; sudo apt-get update -y; }
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler file flex gawk gettext \
+            gcc-multilib g++-multilib git gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool libyaml-dev lld llvm ninja-build p7zip p7zip-full patch \
+            pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo time \
+            uglifyjs upx-ucl unzip wget xmlto xsltproc xxd zlib1g-dev zstd
+      - name: Clone fxfall/ZWRT (next)
+        id: zwrt
+        run: |
+          git clone --depth=1 -b next https://github.com/fxfall/ZWRT.git zwrt
+          SHA=$(git -C zwrt rev-parse --short HEAD)
+          DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
+          # tag 追加 run_number：同一天多次编译避免同名 tag 互相覆盖 Release 资产
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "tag=zwrt-${DATE}-${SHA}-r${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+      # 本地补丁（可选）：把针对本机型的 .patch 放进 patches/local/，自动按序 git apply；
+      # 任一份补丁在新上游上应用失败则中止编译（避免出"看似成功但改动没生效"的包）
+      - name: Apply local patches (optional)
+        working-directory: zwrt
+        run: |
+          shopt -s nullglob
+          patches=(../patches/local/*.patch)
+          if [ ${#patches[@]} -eq 0 ]; then
+            echo "no patches in patches/local, skip"
+            exit 0
+          fi
+          for p in "${patches[@]}"; do
+            name=$(basename "$p")
+            if git apply --check "$p"; then
+              git apply "$p"
+              echo "applied: ${name}"
+            else
+              echo "::error::${name} does not apply on this ZWRT next snapshot; rebase it or drop patches/local/"
+              exit 1
+            fi
+          done
+      # 自定义 overlay：files/ 下的文件按根文件系统路径覆盖进固件
+      # 例：files/etc/uci-defaults/99zz-custom-ui -> 首次启动设置默认主题与语言
+      - name: Apply custom overlay (files/)
+        run: |
+          cp -a files/. zwrt/
+          chmod +x zwrt/etc/uci-defaults/* 2>/dev/null || true
+          echo "===== overlay files in build tree ====="
+          ls -la zwrt/etc/uci-defaults/
+          test -f zwrt/etc/uci-defaults/99zz-custom-ui
+      # 必须在 git clone 之后恢复缓存，否则非空 zwrt/ 目录会导致 git clone 失败
+      - name: Restore ccache & dl cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            zwrt/.ccache
+            zwrt/dl
+          key: zwrt-ccache-${{ hashFiles('configs/**', 'files/**', 'patches/**') }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-ccache-${{ hashFiles('configs/**', 'files/**', 'patches/**') }}-
+            zwrt-ccache-
+      - name: Purge Go module cache (poisoned-cache guard)
+        run: |
+          # 半残的 dl/go-mod-cache 会导致 sing-box/hysteria 报模块子包缺失，每次恢复后强制清空重建
+          rm -rf zwrt/dl/go-mod-cache
+          echo "go-mod-cache purged; dl/ entries remain: $(ls zwrt/dl | wc -l)"
+      - name: Add iStore feed
+        working-directory: zwrt
+        run: |
+          # iStore 官方集成方式（linkease/istore，支持 arm64 + apk 包管理）
+          echo >> feeds.conf.default
+          echo 'src-git istore https://github.com/linkease/istore;main' >> feeds.conf.default
+          cat feeds.conf.default
+      - name: Update & install feeds
+        working-directory: zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          # iStore 官方推荐命令：强制从 istore feed 安装，防 install -a 漏装
+          ./scripts/feeds install -d y -p istore luci-app-store luci-lib-taskd luci-lib-xterm taskd
+          ls package/feeds/istore/ || { echo "::error::istore feed packages not registered"; exit 1; }
+      - name: Vendor iStore packages into main tree
+        working-directory: zwrt
+        run: |
+          # 通过 package/feeds/ 符号链接注册的 iStore 包会在 defconfig 后被静默丢弃，
+          # 直接拷入 package/ 主树并移除 feed 链接（整合 iStore 最稳做法）
+          mkdir -p package/istore-local
+          cp -a feeds/istore/luci/luci-app-store package/istore-local/
+          cp -a feeds/istore/luci/luci-lib-taskd package/istore-local/
+          cp -a feeds/istore/luci/luci-lib-xterm package/istore-local/
+          cp -a feeds/istore/luci/taskd package/istore-local/
+          rm -rf package/feeds/istore
+          ls -la package/istore-local/
+      - name: Apply .config
+        env:
+          CONFIG_FILE: ${{ inputs.config_file || 'configs/g7615v2.config' }}
+          WITH_ISTORE: ${{ inputs.with_istore || 'true' }}
+        run: |
+          cp "${CONFIG_FILE}" zwrt/.config
+          # 兜底确保 ccache 选项不被 defconfig 清除
+          printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> zwrt/.config
+          cd zwrt
+          # make defconfig 会消费 tmp/ 缓存元数据，必须清空让 vendor 进主树的 iStore 包生成 Kconfig 节
+          rm -rf tmp
+          make defconfig || true
+          echo '===== iStore & theme selection state ====='
+          grep -E 'CONFIG_PACKAGE_(luci-app-store|luci-lib-taskd|luci-lib-xterm|taskd|xz-utils|luci-theme-argon)[= ]' .config || echo 'NO MATCH'
+          # 逐项断言（多模式 grep 取"或"会掩盖单项丢失，必须逐个校验）
+          missing=0
+          for opt in CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615v2 CONFIG_TARGET_ROOTFS_INITRAMFS CONFIG_CCACHE CONFIG_PACKAGE_hysteria CONFIG_PACKAGE_luci-app-passwall CONFIG_PACKAGE_luci-app-fwupdate CONFIG_PACKAGE_luci-app-store CONFIG_PACKAGE_luci-theme-argon CONFIG_PACKAGE_luci-app-upnp CONFIG_PACKAGE_luci-app-wol CONFIG_PACKAGE_luci-app-ddns CONFIG_PACKAGE_ddns-scripts-cloudflare CONFIG_PACKAGE_luci-app-diskman CONFIG_PACKAGE_zte-fttrd CONFIG_PACKAGE_luci-app-zte-fttr CONFIG_PACKAGE_zmeshd CONFIG_PACKAGE_zmesh-agent CONFIG_PACKAGE_zmesh-backhaul CONFIG_PACKAGE_luci-app-zmesh; do
+            if [ "$opt" = "CONFIG_PACKAGE_luci-app-store" ] && [ "${WITH_ISTORE}" != "true" ]; then continue; fi
+            if grep -q "^${opt}=y$" .config; then
+              echo "OK      ${opt}"
+            else
+              echo "::error::${opt} NOT active after defconfig"
+              missing=1
+            fi
+          done
+          exit ${missing}
+      - name: Download sources
+        working-directory: zwrt
+        run: |
+          make download -j$(nproc)
+          find dl -size -1024c -exec rm -f {} \;
+      - name: Build firmware
+        working-directory: zwrt
+        run: |
+          CCACHE_DIR="$PWD/.ccache" ccache -z || true
+          make -j$(nproc) || make -j1 V=s
+          echo "===== ccache 命中率统计 ====="
+          CCACHE_DIR="$PWD/.ccache" ccache -s || true
+      - name: Collect artifacts
+        env:
+          WITH_ISTORE: ${{ inputs.with_istore || 'true' }}
+        run: |
+          mkdir -p release
+          find zwrt/bin/targets/zte/zx279133 -maxdepth 1 -type f -exec cp -v {} release/ \;
+          ls -lh release/
+          # manifest 终验：关键插件/主题/overlay 是否真的进了固件
+          MF=$(ls zwrt/bin/targets/zte/zx279133/*.manifest | head -1)
+          for p in luci-app-store luci-app-upnp luci-app-wol luci-app-ddns ddns-scripts-cloudflare luci-app-diskman prplmesh zte-fttrd luci-app-zte-fttr zmeshd zmesh-agent zmesh-backhaul luci-app-zmesh luci-theme-argon; do
+            if grep -q "^${p} " "$MF"; then
+              echo "manifest check: ${p} IS in firmware"
+            else
+              echo "::warning::${p} NOT in firmware manifest"
+            fi
+          done
+          if grep -q "^luci-theme-argon " "$MF"; then :; else
+            echo "::error::luci-theme-argon NOT in firmware manifest（主题未打进固件，检查配置）"
+            exit 1
+          fi
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.zwrt.outputs.tag }}
+          name: "ZWRT ${{ steps.zwrt.outputs.tag }}"
+          body: |
+            - Source: `fxfall/ZWRT@next` (`${{ steps.zwrt.outputs.sha }}`)
+            - Config: `${{ inputs.config_file || 'configs/g7615v2.config' }}`
+            - Target: ZTE ZXHN G7615V2（中国联通 FTTR 主网关，vid=77，ZX279133 + MT7916 Wi-Fi 6）
+            - Plugins: ZWRT 默认套件 + PassWall(含 Hysteria) + iStore + UPnP/网络唤醒/DDNS(Cloudflare)/DiskMan + ZMesh 全栈
+            - UI: 默认主题 argon + 中文（首次启动由 overlay `99zz-custom-ui` 写入）
+            - FTTR 下行光口: 已编入 `zte-fttrd` + `luci-app-zte-fttr`（上游 `next` 测试中，需实机验证从光猫注册）
+            - 产物: `*-initramfs.itb`(内存引导/首刷/救砖) + `*-squashfs-sysupgrade.bin`(正式固件)
+          files: release/*
