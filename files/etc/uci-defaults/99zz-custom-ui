@@ -1,0 +1,20 @@
+#!/bin/sh
+# 首次启动时由 /etc/init.d/boot 执行一次，执行成功后自动删除本脚本。
+# 界面自定义集中改下面两个变量，提交到仓库后重新 Run workflow 即可。
+#   CUSTOM_THEME：/www/luci-static/ 下已编入固件的主题目录名
+#                 （argon / design / bootstrap / material / footstrap / openwrt-2020），留空表示不改
+#   CUSTOM_LANG ：zh_cn / en / auto，留空表示不改
+CUSTOM_THEME="argon"
+CUSTOM_LANG="zh_cn"
+
+if [ -n "$CUSTOM_THEME" ] && [ -d "/www/luci-static/${CUSTOM_THEME}" ]; then
+	uci set luci.main.mediaurlbase="/luci-static/${CUSTOM_THEME}"
+	uci commit luci
+fi
+
+if [ -n "$CUSTOM_LANG" ]; then
+	uci set luci.main.lang="$CUSTOM_LANG"
+	uci commit luci
+fi
+
+exit 0
