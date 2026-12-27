@@ -1,0 +1,24 @@
+﻿diff --git a/target/linux/generic/other-files/init b/target/linux/generic/other-files/init
+--- a/target/linux/generic/other-files/init
++++ b/target/linux/generic/other-files/init
+@@ -1,14 +1,10 @@
+ #!/bin/sh
+ # Copyright (C) 2006 OpenWrt.org
+ export INITRAMFS=1
+ 
+-# switch to tmpfs to allow run daemons in jail on initramfs boot
+-DIRS=$(echo *)
+-NEW_ROOT=/new_root
+-
+-mkdir -p $NEW_ROOT
+-mount -t tmpfs tmpfs $NEW_ROOT
+-
+-cp -pr $DIRS $NEW_ROOT
+-
+-exec switch_root $NEW_ROOT /sbin/init
++# Skip copying the whole rootfs to tmpfs at /new_root before switch_root.
++# On G7615V2 (512 MiB RAM, ~330 MiB usable) this build's rootfs is ~190 MiB,
++# so a second copy triggers the OOM killer on cp during initramfs boot and
++# leaves a partial /new_root, hanging procd at "procd: - ubus -".
++# initramfs is only used for first flash/backup here; stay on initramfs root.
++exec /sbin/init
