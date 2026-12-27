@@ -1,0 +1,61 @@
+name: Diag Config
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout config repo
+        uses: actions/checkout@v4
+      - name: Install minimal build deps
+        run: |
+          MS_LISTS=$(grep -rl 'packages\.microsoft\.com' /etc/apt/sources.list.d/ 2>/dev/null || true)
+          if [ -n "$MS_LISTS" ]; then sudo rm -f $MS_LISTS; fi
+          sudo apt-get update -y || { sleep 10; sudo apt-get update -y; }
+          sudo apt-get install -y build-essential gawk git libncurses-dev unzip zlib1g-dev file wget rsync python3 libelf-dev libssl-dev
+      - name: Clone fxfall/ZWRT (next)
+        run: |
+          git clone --depth=1 -b next https://github.com/fxfall/ZWRT.git zwrt
+          git -C zwrt rev-parse --short HEAD
+      - name: Apply custom overlay (files/)
+        run: |
+          cp -a files/. zwrt/
+      - name: Add iStore feed
+        working-directory: zwrt
+        run: |
+          echo 'src-git istore https://github.com/linkease/istore;main' >> feeds.conf.default
+      - name: Update & install feeds
+        working-directory: zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          ./scripts/feeds install -d y -p istore luci-app-store luci-lib-taskd luci-lib-xterm taskd || true
+          mkdir -p package/istore-local
+          cp -a feeds/istore/luci/luci-app-store package/istore-local/ || true
+          cp -a feeds/istore/luci/luci-lib-taskd package/istore-local/ || true
+          cp -a feeds/istore/luci/luci-lib-xterm package/istore-local/ || true
+          cp -a feeds/istore/luci/taskd package/istore-local/ || true
+          rm -rf package/feeds/istore
+      - name: Apply config and defconfig
+        run: |
+          cp configs/g7615v2.config zwrt/.config
+          printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> zwrt/.config
+          cd zwrt
+          rm -rf tmp
+          make defconfig || true
+          echo "===== diag busybox ====="
+          echo "BUSYBOX_CUSTOM lines:"
+          grep -E '^# CONFIG_BUSYBOX_CUSTOM is not set|^CONFIG_BUSYBOX_CUSTOM=' .config || echo "none"
+          echo "count CONFIG_BUSYBOX_DEFAULT_:"
+          grep -c 'CONFIG_BUSYBOX_DEFAULT_' .config || true
+          echo "sample default lines:"
+          grep -E 'CONFIG_BUSYBOX_DEFAULT_(BASENAME|DIRNAME|HEAD|HEXDUMP|STRINGS)' .config || echo "no sample default lines"
+          echo "total lines: $(wc -l < .config)"
+      - name: Upload .config artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: diag-config
+          path: zwrt/.config
