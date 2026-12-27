@@ -85,19 +85,19 @@ jobs:
               exit 1
             fi
           done
+          echo "===== target/linux/generic/other-files/init after patches ====="
+          cat target/linux/generic/other-files/init
       # 自定义 overlay：仓库 files/ 对应 OpenWrt 构建树自定义目录 $(TOPDIR)/files
-      # OpenWrt 只认 zwrt/files/ 作为覆盖层（之前误拷到 zwrt/ 根目录导致从未生效）
-      # 例：files/etc/uci-defaults/99zz-custom-ui -> 首次启动设置默认主题与语言
-      #     files/init -> initramfs 启动时跳过整根系统复制到 tmpfs（避免 512MB RAM OOM）
+      # 注意：overlay 在 base-files 等包安装之前落盘，只能新增文件（如 uci-defaults），
+      # 不能覆盖包内已有文件（如根 /init 需走 patches/local/ 改源码）
       - name: Apply custom overlay (files/)
         run: |
           mkdir -p zwrt/files
           cp -a files/. zwrt/files/
-          chmod +x zwrt/files/init zwrt/files/etc/uci-defaults/* 2>/dev/null || true
+          chmod +x zwrt/files/etc/uci-defaults/* 2>/dev/null || true
           echo "===== overlay files in build tree (zwrt/files) ====="
-          ls -la zwrt/files/ zwrt/files/etc/uci-defaults/
+          find zwrt/files -maxdepth 4 -type f -ls
           test -f zwrt/files/etc/uci-defaults/99zz-custom-ui
-          test -f zwrt/files/init
       # 必须在 git clone 之后恢复缓存，否则非空 zwrt/ 目录会导致 git clone 失败
       - name: Restore ccache & dl cache
         uses: actions/cache@v4
