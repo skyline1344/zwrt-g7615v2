@@ -1,0 +1,13 @@
+#!/bin/sh
+# Copyright (C) 2006 OpenWrt.org
+#
+# The stock OpenWrt /init copies the whole rootfs to a tmpfs at /new_root
+# before switch_root (to allow jailing daemons). On G7615V2 (512 MiB RAM,
+# ~330 MiB usable) this build's rootfs is ~190 MiB, so copying it a second
+# time triggers the OOM killer on `cp`, leaving a partial /new_root and
+# hanging procd at "procd: - ubus -" during initramfs boot.
+#
+# initramfs is only used for first flash / backup / recovery here, so keep
+# the original pre-tmpfs behaviour: stay on the initramfs root and run procd.
+export INITRAMFS=1
+exec /sbin/init
